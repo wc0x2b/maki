@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +31,12 @@ const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// one, so it says how to get the result back.
 pub(super) const CLEARED_TOOL_RESULT: &str =
     "[Old tool result cleared to save context. Call the tool again if you need it.]";
+/// Stands in for a long string field of a cleared call's input, such as the
+/// content of a `write`, which is on disk by then.
+pub(super) const CLEARED_TOOL_INPUT: &str = "[cleared]";
+/// Shorter input fields say what a call did, such as a path or a command, so
+/// a clear keeps them.
+const MIN_CLEARED_INPUT_BYTES: usize = 256;
 /// A clear rewrites earlier messages and so voids the provider's prompt cache.
 /// Below this many bytes freed, the cache is worth more than the room.
 pub(super) const MIN_CLEARED_BYTES: usize = 16 * 1024;
@@ -189,13 +195,39 @@ pub(super) fn clear_trigger(model: &Model, config: &AgentConfig) -> Option<u32> 
         .map(|percent| percent_of(model.context_window, percent))
 }
 
-/// The tool results that a clear keeping the newest `keep` would replace,
-/// oldest first, and the bytes that would free.
-fn clearable_tool_results(messages: &[Message], keep: usize) -> (Vec<(usize, usize)>, usize) {
-    let mut positions = tool_result_positions(messages);
-    positions.truncate(positions.len().saturating_sub(keep));
-    positions.retain(|&pos| tool_result(messages, pos).1 != CLEARED_TOOL_RESULT);
-    let freed = positions
+/// What a clear keeping the newest `keep` results would change.
+struct ClearPlan {
+    results: Vec<(usize, usize)>,
+    calls: Vec<(usize, usize)>,
+    freed: usize,
+}
+
+/// Replaces each long string in `input` with [`CLEARED_TOOL_INPUT`]. Returns
+/// the bytes freed.
+fn shrink_input(input: &mut Value) -> usize {
+    match input {
+        Value::String(text) if text.len() > MIN_CLEARED_INPUT_BYTES => {
+            let freed = text.len() - CLEARED_TOOL_INPUT.len();
+            *text = CLEARED_TOOL_INPUT.into();
+            freed
+        }
+        Value::Array(items) => items.iter_mut().map(shrink_input).sum(),
+        Value::Object(fields) => fields.values_mut().map(shrink_input).sum(),
+        _ => 0,
+    }
+}
+
+/// The calls of the old results get their long inputs cleared too. A call
+/// with a thought signature stays whole, because the signature covers it.
+fn plan_clear(messages: &[Message], keep: usize) -> ClearPlan {
+    let mut results = tool_result_positions(messages);
+    results.truncate(results.len().saturating_sub(keep));
+    let old_ids: HashSet<&str> = results
+        .iter()
+        .map(|&pos| tool_result(messages, pos).0)
+        .collect();
+    results.retain(|&pos| tool_result(messages, pos).1 != CLEARED_TOOL_RESULT);
+    let mut freed: usize = results
         .iter()
         .map(|&pos| {
             tool_result(messages, pos)
@@ -204,26 +236,55 @@ fn clearable_tool_results(messages: &[Message], keep: usize) -> (Vec<(usize, usi
                 .saturating_sub(CLEARED_TOOL_RESULT.len())
         })
         .sum();
-    (positions, freed)
+    let mut calls = Vec::new();
+    for (m, msg) in messages.iter().enumerate() {
+        for (b, block) in msg.content.iter().enumerate() {
+            if let ContentBlock::ToolUse {
+                id,
+                input,
+                thought_signature: None,
+                ..
+            } = block
+                && old_ids.contains(id.as_str())
+            {
+                let call_freed = shrink_input(&mut input.clone());
+                if call_freed > 0 {
+                    freed += call_freed;
+                    calls.push((m, b));
+                }
+            }
+        }
+    }
+    ClearPlan {
+        results,
+        calls,
+        freed,
+    }
 }
 
 /// Observation masking (Lindenbauer et al., 2025, arXiv 2508.21433): every
-/// tool result but the newest `keep` becomes [`CLEARED_TOOL_RESULT`], while the
-/// calls and the model's own text stay. Nothing changes unless that frees
-/// [`MIN_CLEARED_BYTES`]. Returns the bytes freed.
+/// tool result but the newest `keep` becomes [`CLEARED_TOOL_RESULT`], and the
+/// long input fields of their calls become [`CLEARED_TOOL_INPUT`]. The call
+/// names, the short fields and the model's own text stay. Nothing changes
+/// unless that frees [`MIN_CLEARED_BYTES`]. Returns the bytes freed.
 pub(super) fn clear_old_tool_results(history: &mut History, keep: usize) -> usize {
-    let (positions, freed) = clearable_tool_results(history.as_slice(), keep);
-    if freed < MIN_CLEARED_BYTES {
+    let plan = plan_clear(history.as_slice(), keep);
+    if plan.freed < MIN_CLEARED_BYTES {
         return 0;
     }
     history.rewrite(|messages| {
-        for (m, b) in positions {
+        for (m, b) in plan.results {
             if let ContentBlock::ToolResult { content, .. } = &mut messages[m].content[b] {
                 *content = CLEARED_TOOL_RESULT.into();
             }
         }
+        for (m, b) in plan.calls {
+            if let ContentBlock::ToolUse { input, .. } = &mut messages[m].content[b] {
+                shrink_input(input);
+            }
+        }
     });
-    freed
+    plan.freed
 }
 
 fn normalize(text: Option<&str>) -> Option<&str> {
@@ -2381,5 +2442,93 @@ mod tests {
             clear_trigger(&small_context_model(CLEAR_WINDOW), &config),
             expected
         );
+    }
+
+    const WRITE_PATH: &str = "src/lib.rs";
+    const SIGNATURE: &str = "signed";
+    const INPUT_PATH_MSG: &str = "a clear must keep the short fields that say what a call did";
+    const NEWEST_CALL_MSG: &str = "the calls of the kept results must stay whole";
+    const SIGNED_CALL_MSG: &str = "a signed call must stay whole, or its signature breaks";
+
+    fn write_round(id: &str, content: &str, result: &str) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    "write",
+                    json!({"path": WRITE_PATH, "content": content}),
+                )],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(id, result, false)],
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn call_inputs(history: &History) -> Vec<&Value> {
+        history
+            .as_slice()
+            .iter()
+            .flat_map(|msg| &msg.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { input, .. } => Some(input),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Small results and one large write, as when a model writes code: only
+    /// the input can free enough.
+    #[test]
+    fn clear_old_tool_results_clears_the_long_inputs_of_old_calls() {
+        let big = big_result();
+        let mut messages: Vec<Message> = write_round("t1", &big, OLD_RESULT).into();
+        messages.extend(write_round("t2", NEW_RESULT, NEW_RESULT));
+        let mut history = History::new(messages);
+
+        assert!(clear_old_tool_results(&mut history, 1) >= MIN_CLEARED_BYTES);
+
+        let inputs = call_inputs(&history);
+        assert_eq!(inputs[0]["content"], CLEARED_TOOL_INPUT);
+        assert_eq!(inputs[0]["path"], WRITE_PATH, "{INPUT_PATH_MSG}");
+        assert_eq!(inputs[1]["content"], NEW_RESULT, "{NEWEST_CALL_MSG}");
+        assert_eq!(result_contents(&history), [CLEARED_TOOL_RESULT, NEW_RESULT]);
+    }
+
+    #[test]
+    fn clear_old_tool_results_keeps_a_signed_call() {
+        let big = big_result();
+        let mut messages: Vec<Message> = write_round("t1", &big, OLD_RESULT).into();
+        if let ContentBlock::ToolUse {
+            thought_signature, ..
+        } = &mut messages[0].content[0]
+        {
+            *thought_signature = Some(SIGNATURE.into());
+        }
+        messages.extend(write_round("t2", NEW_RESULT, NEW_RESULT));
+        let mut history = History::new(messages);
+
+        assert_eq!(
+            clear_old_tool_results(&mut history, 1),
+            0,
+            "{SIGNED_CALL_MSG}"
+        );
+        assert_eq!(
+            call_inputs(&history)[0]["content"],
+            big.as_str(),
+            "{SIGNED_CALL_MSG}"
+        );
+    }
+
+    #[test_case(json!("x".repeat(MIN_CLEARED_INPUT_BYTES)), json!("x".repeat(MIN_CLEARED_INPUT_BYTES)) ; "short_string_stays")]
+    #[test_case(json!("x".repeat(MIN_CLEARED_INPUT_BYTES + 1)), json!(CLEARED_TOOL_INPUT) ; "long_string_cleared")]
+    #[test_case(json!({"edits": [{"old": "x".repeat(MIN_CLEARED_INPUT_BYTES + 1), "line": 3}]}), json!({"edits": [{"old": CLEARED_TOOL_INPUT, "line": 3}]}) ; "nested_fields")]
+    fn shrink_input_clears_only_long_strings(mut input: Value, expected: Value) {
+        shrink_input(&mut input);
+        assert_eq!(input, expected);
     }
 }
