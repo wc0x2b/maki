@@ -1189,14 +1189,41 @@ impl<'h> Agent<'h> {
         {
             return Ok(());
         }
-        let context_size = self.gauge.size();
-        if !self.auto_compact
-            || !compaction::is_overflow(u64::from(context_size), &self.model, &self.config)
+        if !self.auto_compact {
+            return Ok(());
+        }
+        if compaction::clear_trigger(&self.model, &self.config)
+            .is_some_and(|trigger| self.gauge.size() >= trigger)
         {
+            self.clear_old_tool_results();
+        }
+        let context_size = self.gauge.size();
+        if !compaction::is_overflow(u64::from(context_size), &self.model, &self.config) {
             return Ok(());
         }
         info!(context_size, "auto-compacting");
         self.compact_now(CompactReason::Auto).await
+    }
+
+    /// Frees room without a summary, so the model keeps its own reasoning. The
+    /// gauge then counts what is left, as after a compaction.
+    fn clear_old_tool_results(&mut self) {
+        let context_size_before = self.gauge.size();
+        let freed_bytes =
+            compaction::clear_old_tool_results(self.history, self.config.clear_tool_results_keep);
+        if freed_bytes == 0 {
+            return;
+        }
+        if let Some((system, tools)) = self.history.request_prefix() {
+            self.gauge.reset(self.history.as_slice(), system, tools);
+        }
+        info!(
+            freed_bytes,
+            context_size_before,
+            context_size_after = self.gauge.size(),
+            keep = self.config.clear_tool_results_keep,
+            "cleared old tool results"
+        );
     }
 
     /// A compaction the user or the model asked for, whatever the context
@@ -3952,6 +3979,76 @@ mod tests {
         if !expected {
             assert!(compaction_events(&events).is_empty());
         }
+    }
+
+    const CLEAR_PERCENT: u32 = 50;
+    /// Over [`CLEAR_PERCENT`] of the 200K window and under the compaction
+    /// threshold, so only a clear can run.
+    const CLEAR_GAUGE: u32 = 120_000;
+    const CLEAR_KEEP: usize = 1;
+    const CLEAR_NEW_RESULT: &str = "the newest result";
+    const CLEAR_NO_SUMMARY_MSG: &str = "a clear frees room without a summary";
+
+    fn clear_result_contents(history: &History) -> Vec<&str> {
+        history
+            .as_slice()
+            .iter()
+            .flat_map(|msg| &msg.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test_case(Some(CLEAR_PERCENT), true ; "clears_over_the_trigger")]
+    #[test_case(None, false ; "off_when_unset")]
+    #[tokio::test]
+    async fn try_auto_compact_clears_old_tool_results(at: Option<u32>, expected: bool) {
+        let big = "x".repeat(compaction::MIN_CLEARED_BYTES + compaction::CLEARED_TOOL_RESULT.len());
+        let mut history = History::new(vec![
+            Message::user("go".into()),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("t1", big.as_str(), false)],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("t2", CLEAR_NEW_RESULT, false)],
+                ..Default::default()
+            },
+        ]);
+        // The gauge counts the frame too, so a clear can only remeasure with one.
+        let model = small_context_model(200_000, 8_192);
+        let context = RunContext::render(
+            &Vars::new(),
+            "",
+            &ResolvedPrompts::default(),
+            &model,
+            RequestTools::default(),
+        );
+        fit_frame(&mut history, context, None, &model);
+        let (mut agent, mut event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
+        *agent.gauge = ContextGauge::restored(CLEAR_GAUGE);
+        agent.model = Arc::new(model);
+        agent.config.clear_tool_results_at = at;
+        agent.config.clear_tool_results_keep = CLEAR_KEEP;
+
+        agent.try_auto_compact().await.unwrap();
+
+        assert_eq!(agent.gauge.size() < CLEAR_GAUGE, expected);
+        drop(agent);
+        assert!(
+            compaction_events(&drain_events(&mut event_rx)).is_empty(),
+            "{CLEAR_NO_SUMMARY_MSG}"
+        );
+        let oldest = if expected {
+            compaction::CLEARED_TOOL_RESULT
+        } else {
+            big.as_str()
+        };
+        assert_eq!(clear_result_contents(&history), [oldest, CLEAR_NEW_RESULT]);
     }
 
     const OVERFLOW_CHUNK: &str = "restored transcript chunk ";

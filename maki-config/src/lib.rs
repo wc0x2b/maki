@@ -83,6 +83,10 @@ pub const DEFAULT_INPUT_HISTORY_SIZE: usize = 100;
 pub const MIN_OUTPUT_BYTES: usize = 1024;
 pub const MIN_OUTPUT_LINES: usize = 10;
 pub const MIN_MAX_CONTINUATION_TURNS: u32 = 1;
+/// The JetBrains study of observation masking found 10 recent results best:
+/// fewer starved the agent, and 20 did worse again (arXiv 2508.21433).
+pub const DEFAULT_CLEAR_TOOL_RESULTS_KEEP: usize = 10;
+pub const MIN_CLEAR_TOOL_RESULTS_KEEP: usize = 1;
 pub const MIN_COMPACTION_BUFFER: u32 = 1_000;
 pub const MIN_MAX_TURN_OUTPUT: u32 = 1_024;
 const MAX_COMPACTION_PERCENT: u8 = 99;
@@ -798,6 +802,19 @@ impl<'de> Deserialize<'de> for CompactionBuffer {
     }
 }
 
+fn deserialize_window_percent<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u32>, D::Error> {
+    let percent = u32::deserialize(d)?;
+    if (1..=u32::from(MAX_COMPACTION_PERCENT)).contains(&percent) {
+        Ok(Some(percent))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "clear_tool_results_at must be a percent from 1 to {MAX_COMPACTION_PERCENT}"
+        )))
+    }
+}
+
 #[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentFileConfig {
@@ -806,6 +823,9 @@ pub struct AgentFileConfig {
     pub max_continuation_turns: Option<u32>,
     pub max_turn_output: Option<u32>,
     pub compaction_buffer: Option<CompactionBuffer>,
+    #[serde(deserialize_with = "deserialize_window_percent")]
+    pub clear_tool_results_at: Option<u32>,
+    pub clear_tool_results_keep: Option<usize>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
@@ -1413,6 +1433,17 @@ pub struct AgentConfig {
     pub compaction_buffer: CompactionBuffer,
 
     #[config(
+        ty = "u32",
+        default = "None",
+        default_doc = "off",
+        desc = "Percent of the context window at which old tool results are cleared: each one but the newest `clear_tool_results_keep` becomes a short note, and the calls and the model's own text stay. A clear voids the prompt cache, so it only runs when it frees 16 KB or more. Off when unset. Meant for small local models, whose context fills with file reads long before compaction"
+    )]
+    pub clear_tool_results_at: Option<u32>,
+
+    #[config(default = DEFAULT_CLEAR_TOOL_RESULTS_KEEP, min = MIN_CLEAR_TOOL_RESULTS_KEEP, desc = "How many of the newest tool results a clear keeps whole")]
+    pub clear_tool_results_keep: usize,
+
+    #[config(
         ty = "String",
         default = "None",
         desc = "Extra instructions appended to the compaction summary prompt"
@@ -1480,6 +1511,10 @@ impl AgentConfig {
                 .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),
             max_turn_output: file.max_turn_output.unwrap_or(DEFAULT_MAX_TURN_OUTPUT),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
+            clear_tool_results_at: file.clear_tool_results_at,
+            clear_tool_results_keep: file
+                .clear_tool_results_keep
+                .unwrap_or(DEFAULT_CLEAR_TOOL_RESULTS_KEEP),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
@@ -2787,6 +2822,23 @@ mod tests {
     #[test_case("\"abc%\"" ; "non_numeric_percent")]
     fn compaction_buffer_rejects(json: &str) {
         assert!(serde_json::from_str::<CompactionBuffer>(json).is_err());
+    }
+
+    #[test_case("{}", None, DEFAULT_CLEAR_TOOL_RESULTS_KEEP ; "off_by_default")]
+    #[test_case(r#"{"clear_tool_results_at": 50, "clear_tool_results_keep": 4}"#, Some(50), 4 ; "set")]
+    #[test_case(r#"{"clear_tool_results_at": 99}"#, Some(99), DEFAULT_CLEAR_TOOL_RESULTS_KEEP ; "highest_percent")]
+    fn clear_tool_results_deserializes(json: &str, at: Option<u32>, keep: usize) {
+        let file: AgentFileConfig = serde_json::from_str(json).unwrap();
+        let config = AgentConfig::from_file(file);
+        assert_eq!(config.clear_tool_results_at, at);
+        assert_eq!(config.clear_tool_results_keep, keep);
+    }
+
+    #[test_case(r#"{"clear_tool_results_at": 0}"# ; "zero_percent")]
+    #[test_case(r#"{"clear_tool_results_at": 100}"# ; "percent_too_high")]
+    #[test_case(r#"{"clear_tool_results_at": "50%"}"# ; "percent_string")]
+    fn clear_tool_results_at_rejects(json: &str) {
+        assert!(serde_json::from_str::<AgentFileConfig>(json).is_err());
     }
 
     #[test_case("\"auto\"", ShellPreference::Auto ; "auto")]

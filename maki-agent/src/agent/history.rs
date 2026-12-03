@@ -380,7 +380,7 @@ impl History {
     }
 
     /// Any other change, so a consumer has to start the list over.
-    fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
+    pub(crate) fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         self.snapshot.epoch = next_epoch();
         self.edit(f);
     }

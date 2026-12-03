@@ -26,6 +26,14 @@ use crate::{
 
 const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
+/// Stands in for a tool result that [`clear_old_tool_results`] took out of the
+/// live transcript. Unlike the summarizer's placeholder, the model reads this
+/// one, so it says how to get the result back.
+pub(super) const CLEARED_TOOL_RESULT: &str =
+    "[Old tool result cleared to save context. Call the tool again if you need it.]";
+/// A clear rewrites earlier messages and so voids the provider's prompt cache.
+/// Below this many bytes freed, the cache is worth more than the room.
+pub(super) const MIN_CLEARED_BYTES: usize = 16 * 1024;
 /// How much of the newest tool output survives a compaction verbatim. This
 /// used to be a count, which kept three huge results and threw away thirty
 /// cheap ones, so one giant MCP dump could sit in the protected tail and blow
@@ -171,6 +179,51 @@ pub(super) async fn steer_compaction(
 
 fn percent_of(tokens: u32, percent: u32) -> u32 {
     (u64::from(tokens) * u64::from(percent) / 100) as u32
+}
+
+/// The context size at which [`clear_old_tool_results`] runs, or `None` when
+/// the config leaves clearing off.
+pub(super) fn clear_trigger(model: &Model, config: &AgentConfig) -> Option<u32> {
+    config
+        .clear_tool_results_at
+        .map(|percent| percent_of(model.context_window, percent))
+}
+
+/// The tool results that a clear keeping the newest `keep` would replace,
+/// oldest first, and the bytes that would free.
+fn clearable_tool_results(messages: &[Message], keep: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut positions = tool_result_positions(messages);
+    positions.truncate(positions.len().saturating_sub(keep));
+    positions.retain(|&pos| tool_result(messages, pos).1 != CLEARED_TOOL_RESULT);
+    let freed = positions
+        .iter()
+        .map(|&pos| {
+            tool_result(messages, pos)
+                .1
+                .len()
+                .saturating_sub(CLEARED_TOOL_RESULT.len())
+        })
+        .sum();
+    (positions, freed)
+}
+
+/// Observation masking (Lindenbauer et al., 2025, arXiv 2508.21433): every
+/// tool result but the newest `keep` becomes [`CLEARED_TOOL_RESULT`], while the
+/// calls and the model's own text stay. Nothing changes unless that frees
+/// [`MIN_CLEARED_BYTES`]. Returns the bytes freed.
+pub(super) fn clear_old_tool_results(history: &mut History, keep: usize) -> usize {
+    let (positions, freed) = clearable_tool_results(history.as_slice(), keep);
+    if freed < MIN_CLEARED_BYTES {
+        return 0;
+    }
+    history.rewrite(|messages| {
+        for (m, b) in positions {
+            if let ContentBlock::ToolResult { content, .. } = &mut messages[m].content[b] {
+                *content = CLEARED_TOOL_RESULT.into();
+            }
+        }
+    });
+    freed
 }
 
 fn normalize(text: Option<&str>) -> Option<&str> {
@@ -2229,6 +2282,104 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert!(
             matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
+        );
+    }
+
+    const CLEAR_WINDOW: u32 = 32_768;
+    const CLEAR_PERCENT: u32 = 50;
+    const CLEAR_NOOP_MSG: &str = "a clear below the minimum must leave the history as it was";
+    const CLEAR_ONCE_MSG: &str = "a result cleared once must not count as freed again";
+    const CLEAR_TEXT_MSG: &str = "a clear must keep the model's own text";
+
+    /// Frees exactly the minimum, since its placeholder stays behind.
+    fn big_result() -> String {
+        "x".repeat(MIN_CLEARED_BYTES + CLEARED_TOOL_RESULT.len())
+    }
+
+    fn results_history(results: &[&str]) -> History {
+        let mut messages: Vec<Message> = results
+            .iter()
+            .enumerate()
+            .map(|(i, result)| Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(format!("t{i}"), *result, false)],
+                ..Default::default()
+            })
+            .collect();
+        messages.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: KEPT_TEXT.into(),
+            }],
+            ..Default::default()
+        });
+        History::new(messages)
+    }
+
+    fn result_contents(history: &History) -> Vec<&str> {
+        let messages = history.as_slice();
+        tool_result_positions(messages)
+            .into_iter()
+            .map(|pos| super::tool_result(messages, pos).1)
+            .collect()
+    }
+
+    #[test_case(1, &[CLEARED_TOOL_RESULT, CLEARED_TOOL_RESULT, NEW_RESULT] ; "keep_one")]
+    #[test_case(2, &[CLEARED_TOOL_RESULT, OLD_RESULT, NEW_RESULT] ; "keep_two")]
+    fn clear_old_tool_results_keeps_the_newest(keep: usize, expected: &[&str]) {
+        let big = big_result();
+        let mut history = results_history(&[&big, OLD_RESULT, NEW_RESULT]);
+
+        let freed = clear_old_tool_results(&mut history, keep);
+
+        assert!(freed >= MIN_CLEARED_BYTES);
+        assert_eq!(result_contents(&history), expected);
+        assert!(history.has_unsaved());
+        let last = history.as_slice().last().unwrap();
+        assert!(
+            matches!(&last.content[..], [ContentBlock::Text { text }] if text == KEPT_TEXT),
+            "{CLEAR_TEXT_MSG}"
+        );
+    }
+
+    #[test_case(&[OLD_RESULT, NEW_RESULT], 1 ; "too_little_to_free")]
+    #[test_case(&[OLD_RESULT, NEW_RESULT], 5 ; "keep_covers_every_result")]
+    #[test_case(&[], 1 ; "no_results")]
+    fn clear_old_tool_results_below_the_minimum_changes_nothing(results: &[&str], keep: usize) {
+        let mut history = results_history(results);
+
+        assert_eq!(
+            clear_old_tool_results(&mut history, keep),
+            0,
+            "{CLEAR_NOOP_MSG}"
+        );
+        assert_eq!(result_contents(&history), results, "{CLEAR_NOOP_MSG}");
+        assert!(!history.has_unsaved(), "{CLEAR_NOOP_MSG}");
+    }
+
+    #[test]
+    fn clear_old_tool_results_frees_a_result_once() {
+        let big = big_result();
+        let mut history = results_history(&[&big, NEW_RESULT]);
+
+        assert!(clear_old_tool_results(&mut history, 1) > 0);
+        assert_eq!(
+            clear_old_tool_results(&mut history, 1),
+            0,
+            "{CLEAR_ONCE_MSG}"
+        );
+    }
+
+    #[test_case(None, None ; "off_by_default")]
+    #[test_case(Some(CLEAR_PERCENT), Some(CLEAR_WINDOW / 2) ; "percent_of_the_window")]
+    fn clear_trigger_reads_the_config(percent: Option<u32>, expected: Option<u32>) {
+        let config = AgentConfig {
+            clear_tool_results_at: percent,
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            clear_trigger(&small_context_model(CLEAR_WINDOW), &config),
+            expected
         );
     }
 }
