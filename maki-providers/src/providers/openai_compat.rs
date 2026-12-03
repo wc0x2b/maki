@@ -34,6 +34,11 @@ const PROCESS_TAG_LEN: usize = 8;
 /// The listing every OpenAI compatible API serves, relative to the base URL.
 /// Providers with a second catalog pass their own path instead.
 pub(crate) const MODELS_PATH: &str = "/models";
+/// GPUStack names itself as the owner of each model it serves. Its listing
+/// gives the served context window only in a `meta` object, and only when the
+/// request asks for it with `with_meta`.
+const GPUSTACK_OWNER: &str = "gpustack";
+const GPUSTACK_MODELS_WITH_META_PATH: &str = "/models?with_meta=true";
 /// What a plain openai endpoint takes, and what a declaration that says
 /// nothing about it gets.
 pub(crate) const DEFAULT_MAX_TOKENS_FIELD: &str = "max_tokens";
@@ -299,25 +304,32 @@ impl OpenAiCompatProvider {
         path: &str,
         parse_fn: impl Fn(&Value) -> Option<crate::model::ModelInfo>,
     ) -> Result<Vec<crate::model::ModelInfo>, AgentError> {
-        let base = self.base_url(auth);
-        let url = format!("{base}{path}");
-        let body_text = self.get_text(auth, &url).await?;
-        let body: Value = serde_json::from_str(&body_text)?;
+        let body = self.fetch_models_body(auth, path).await?;
+        Ok(parse_models(&body, parse_fn))
+    }
 
-        let mut models: Vec<crate::model::ModelInfo> = body["data"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(parse_fn).collect())
-            .unwrap_or_default();
-        models.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(models)
+    async fn fetch_models_body(
+        &self,
+        auth: &ResolvedAuth,
+        path: &str,
+    ) -> Result<Value, AgentError> {
+        let base = self.base_url(auth);
+        let body_text = self.get_text(auth, &format!("{base}{path}")).await?;
+        Ok(serde_json::from_str(&body_text)?)
     }
 
     fn default_model_parser(m: &Value) -> Option<crate::model::ModelInfo> {
         let id = m["id"].as_str()?;
+        // GPUStack copies `max_model_len` (vLLM, SGLang) or `n_ctx`
+        // (llama.cpp) from its backend into `meta`. `n_ctx_train` is left
+        // out, because the server can run a smaller window than the model
+        // was trained with.
         let context_window = m["context_length"]
             .as_u64()
             .or_else(|| m["max_model_len"].as_u64())
             .or_else(|| m["max_context_length"].as_u64())
+            .or_else(|| m["meta"]["max_model_len"].as_u64())
+            .or_else(|| m["meta"]["n_ctx"].as_u64())
             .and_then(|v| u32::try_from(v).ok());
         let max_output_tokens = m["max_tokens"]
             .as_u64()
@@ -357,13 +369,51 @@ impl OpenAiCompatProvider {
         })
     }
 
+    /// Lists the models. A GPUStack listing is fetched a second time with
+    /// its `meta`, which holds the served context window. If that second
+    /// request fails, the first listing is used.
     pub async fn do_list_models(
         &self,
         auth: &ResolvedAuth,
     ) -> Result<Vec<crate::model::ModelInfo>, AgentError> {
-        self.fetch_and_parse_models(auth, MODELS_PATH, Self::default_model_parser)
-            .await
+        let mut body = self.fetch_models_body(auth, MODELS_PATH).await?;
+        if lists_gpustack_models_without_meta(&body) {
+            match self
+                .fetch_models_body(auth, GPUSTACK_MODELS_WITH_META_PATH)
+                .await
+            {
+                Ok(with_meta) => body = with_meta,
+                Err(e) => warn!(
+                    provider = &*self.config.provider_name,
+                    error = %e,
+                    "GPUStack did not list model meta, so the context windows are unknown"
+                ),
+            }
+        }
+        Ok(parse_models(&body, Self::default_model_parser))
     }
+}
+
+fn parse_models(
+    body: &Value,
+    parse_fn: impl Fn(&Value) -> Option<crate::model::ModelInfo>,
+) -> Vec<crate::model::ModelInfo> {
+    let mut models: Vec<crate::model::ModelInfo> = body["data"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_fn).collect())
+        .unwrap_or_default();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models
+}
+
+fn lists_gpustack_models_without_meta(body: &Value) -> bool {
+    let Some(models) = body["data"].as_array() else {
+        return false;
+    };
+    models
+        .iter()
+        .any(|m| m["owned_by"].as_str() == Some(GPUSTACK_OWNER))
+        && models.iter().all(|m| m["meta"].is_null())
 }
 
 pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
@@ -887,6 +937,26 @@ mod tests {
         Canned::json(200, r#"{"data":[{"id":"test-model"}]}"#),
     )];
     const REJECTED_SCRIPT: &[Canned] = &[Canned::json(400, r#"{"error":{"message":"rejected"}}"#)];
+    const GPUSTACK_MODEL_ID: &str = "qwen3-8b";
+    const GPUSTACK_WINDOW: u32 = 40_960;
+    const GPUSTACK_PLAIN_LISTING: Canned = Canned::json(
+        200,
+        r#"{"data":[{"id":"qwen3-8b","object":"model","owned_by":"gpustack"}],"object":"list"}"#,
+    );
+    const GPUSTACK_META_LISTING: Canned = Canned::json(
+        200,
+        r#"{"data":[{"id":"qwen3-8b","object":"model","owned_by":"gpustack","meta":{"max_model_len":40960}}],"object":"list"}"#,
+    );
+    const GPUSTACK_SCRIPT: &[Canned] = &[GPUSTACK_PLAIN_LISTING, GPUSTACK_META_LISTING];
+    const GPUSTACK_META_FAILS_SCRIPT: &[Canned] = &[
+        GPUSTACK_PLAIN_LISTING,
+        Canned::json(500, r#"{"error":{"message":"down"}}"#),
+    ];
+    const OTHER_OWNER_SCRIPT: &[Canned] = &[
+        Canned::json(200, r#"{"data":[{"id":"m","owned_by":"vllm"}]}"#),
+        GPUSTACK_META_LISTING,
+    ];
+    const GPUSTACK_META_URL_PATH: &str = "/v1/models?with_meta=true";
     const DECLARED_AGENT: &str = "declared-agent";
     const CREDENTIAL_AGENT: &str = "credential-agent";
     const COUNTS_SURVIVE_A_BAD_COST: &str =
@@ -927,6 +997,25 @@ data: [DONE]\n\n";
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
         assert_eq!(info.context_window, Some(524_288));
         assert_eq!(info.max_output_tokens, Some(65_536));
+    }
+
+    #[test_case(json!({"id": "m", "meta": {"max_model_len": 40_960}}), Some(40_960) ; "gpustack_vllm_meta")]
+    #[test_case(json!({"id": "m", "meta": {"n_ctx": 32_768, "n_ctx_train": 262_144}}), Some(32_768) ; "gpustack_llama_cpp_meta")]
+    #[test_case(json!({"id": "m", "meta": {"n_ctx_train": 262_144}}), None ; "training_window_is_not_the_served_window")]
+    #[test_case(json!({"id": "m", "max_model_len": 8_192, "meta": {"max_model_len": 40_960}}), Some(8_192) ; "top_level_wins_over_meta")]
+    #[test_case(json!({"id": "m", "meta": {"max_model_len": 5_000_000_000_u64}}), None ; "window_past_u32_is_dropped")]
+    fn default_model_parser_reads_the_window_from_meta(model: Value, expected: Option<u32>) {
+        let info = OpenAiCompatProvider::default_model_parser(&model).unwrap();
+        assert_eq!(info.context_window, expected);
+    }
+
+    #[test_case(json!({"data": [{"id": "m", "owned_by": "gpustack"}]}), true ; "gpustack_without_meta")]
+    #[test_case(json!({"data": [{"id": "m", "owned_by": "gpustack", "meta": {}}]}), false ; "gpustack_with_meta")]
+    #[test_case(json!({"data": [{"id": "m", "owned_by": "vllm"}]}), false ; "other_owner")]
+    #[test_case(json!({"data": []}), false ; "empty_listing")]
+    #[test_case(json!({"error": "no data"}), false ; "no_data_array")]
+    fn detects_a_gpustack_listing_without_meta(body: Value, expected: bool) {
+        assert_eq!(lists_gpustack_models_without_meta(&body), expected);
     }
 
     #[test]
@@ -1658,6 +1747,41 @@ data: [DONE]\n\n";
         let requests = requests.lock().unwrap();
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, MODELS_URL_PATH);
+    }
+
+    #[tokio::test]
+    async fn gpustack_listing_is_fetched_again_with_meta() {
+        let (base_url, requests) = serve(GPUSTACK_SCRIPT);
+        let auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
+
+        let models = test_provider().do_list_models(&auth).await.unwrap();
+
+        assert_eq!(models[0].id, GPUSTACK_MODEL_ID);
+        assert_eq!(models[0].context_window, Some(GPUSTACK_WINDOW));
+        let requests = requests.lock().unwrap();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, [MODELS_URL_PATH, GPUSTACK_META_URL_PATH]);
+    }
+
+    #[tokio::test]
+    async fn gpustack_meta_failure_keeps_the_plain_listing() {
+        let (base_url, _requests) = serve(GPUSTACK_META_FAILS_SCRIPT);
+        let auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
+
+        let models = test_provider().do_list_models(&auth).await.unwrap();
+
+        assert_eq!(models[0].id, GPUSTACK_MODEL_ID);
+        assert_eq!(models[0].context_window, None);
+    }
+
+    #[tokio::test]
+    async fn other_servers_are_listed_once() {
+        let (base_url, requests) = serve(OTHER_OWNER_SCRIPT);
+        let auth = ResolvedAuth::for_test(Some(base_url), Vec::new());
+
+        test_provider().do_list_models(&auth).await.unwrap();
+
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
