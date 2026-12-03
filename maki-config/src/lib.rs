@@ -1436,7 +1436,7 @@ pub struct AgentConfig {
         ty = "u32",
         default = "None",
         default_doc = "off",
-        desc = "Percent of the context window at which old tool results are cleared: each one but the newest `clear_tool_results_keep` becomes a short note, and so does each string over 256 bytes in their calls, such as the content of a `write`. The call names, the short fields and the model's own text stay, and a call with a thought signature stays whole. A clear voids the prompt cache, so it only runs when it frees 16 KB or more. Off when unset. Meant for small local models, whose context fills with file reads long before compaction"
+        desc = "Percent of the context window at which old tool results are cleared: each one but the newest `clear_tool_results_keep` becomes a short note, and so does each string over 256 bytes in their calls, such as the content of a `write`. The call names, the short fields and the model's own text stay. The newest result of each tool for each file stays, so the model does not read the file again, and a call with a thought signature stays whole. A clear voids the prompt cache, so it only runs when it frees 16 KB or more. Off when unset. Meant for small local models, whose context fills with file reads long before compaction"
     )]
     pub clear_tool_results_at: Option<u32>,
 

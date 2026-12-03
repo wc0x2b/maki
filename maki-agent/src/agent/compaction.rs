@@ -217,7 +217,30 @@ fn shrink_input(input: &mut Value) -> usize {
     }
 }
 
-/// The calls of the old results get their long inputs cleared too. A call
+/// The input field that names the file a call works on.
+const PATH_FIELD: &str = "path";
+
+/// The result of the newest call of each tool on each file, such as the last
+/// `read` of `src/lib.rs`. A clear spares these: the model is likely still
+/// working on that file, and in the bench a model that lost them read the
+/// same files again and again. Older results for the same file are out of
+/// date, so a clear takes them.
+fn newest_per_file(messages: &[Message]) -> HashSet<&str> {
+    let mut newest: HashMap<(&str, &str), &str> = HashMap::new();
+    for block in messages.iter().flat_map(|msg| &msg.content) {
+        if let ContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+            && let Some(path) = input.get(PATH_FIELD).and_then(Value::as_str)
+        {
+            newest.insert((name, path), id);
+        }
+    }
+    newest.into_values().collect()
+}
+
+/// The calls of the old results get their long inputs cleared too, also
+/// when their result is spared, since a write's content is on disk. A call
 /// with a thought signature stays whole, because the signature covers it.
 fn plan_clear(messages: &[Message], keep: usize) -> ClearPlan {
     let mut results = tool_result_positions(messages);
@@ -226,7 +249,11 @@ fn plan_clear(messages: &[Message], keep: usize) -> ClearPlan {
         .iter()
         .map(|&pos| tool_result(messages, pos).0)
         .collect();
-    results.retain(|&pos| tool_result(messages, pos).1 != CLEARED_TOOL_RESULT);
+    let spared = newest_per_file(messages);
+    results.retain(|&pos| {
+        let (id, content, _) = tool_result(messages, pos);
+        content != CLEARED_TOOL_RESULT && !spared.contains(id)
+    });
     let mut freed: usize = results
         .iter()
         .map(|&pos| {
@@ -2530,5 +2557,71 @@ mod tests {
     fn shrink_input_clears_only_long_strings(mut input: Value, expected: Value) {
         shrink_input(&mut input);
         assert_eq!(input, expected);
+    }
+
+    const OTHER_PATH: &str = "src/main.rs";
+    const SPARED_MSG: &str =
+        "the newest result for a file must stay, so the model does not read it again";
+    const STALE_MSG: &str = "an older result for the same file is out of date and must go";
+
+    fn tool_round(id: &str, name: &str, input: Value, result: &str) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(id, name, input)],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(id, result, false)],
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn clear_old_tool_results_spares_the_newest_result_for_each_file() {
+        let big = big_result();
+        let messages: Vec<Message> = [
+            tool_round("t1", "read", json!({"path": WRITE_PATH}), &big),
+            tool_round("t2", "read", json!({"path": OTHER_PATH}), OLD_RESULT),
+            tool_round("t3", "read", json!({"path": WRITE_PATH}), OLD_RESULT),
+            tool_round("t4", "bash", json!({"command": "cargo test"}), NEW_RESULT),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut history = History::new(messages);
+
+        assert!(clear_old_tool_results(&mut history, 1) >= MIN_CLEARED_BYTES);
+
+        let contents = result_contents(&history);
+        assert_eq!(contents[0], CLEARED_TOOL_RESULT, "{STALE_MSG}");
+        assert_eq!(contents[1..3], [OLD_RESULT, OLD_RESULT], "{SPARED_MSG}");
+        assert_eq!(contents[3], NEW_RESULT);
+    }
+
+    /// A write's content is on disk, so its input goes even when its own
+    /// result is spared as the newest for that file.
+    #[test]
+    fn clear_old_tool_results_clears_the_input_of_a_spared_write() {
+        let big = big_result();
+        let messages: Vec<Message> = [
+            write_round("t1", &big, OLD_RESULT),
+            tool_round("t2", "bash", json!({"command": "cargo test"}), NEW_RESULT),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut history = History::new(messages);
+
+        assert!(clear_old_tool_results(&mut history, 1) >= MIN_CLEARED_BYTES);
+
+        assert_eq!(call_inputs(&history)[0]["content"], CLEARED_TOOL_INPUT);
+        assert_eq!(
+            result_contents(&history),
+            [OLD_RESULT, NEW_RESULT],
+            "{SPARED_MSG}"
+        );
     }
 }
